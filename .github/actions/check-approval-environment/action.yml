@@ -1,0 +1,33 @@
+name: check-approval-environment
+description: >-
+  承認の Environment（deploy-approval-<環境>）に Required reviewers があることを確かめる。
+  GitHub は、存在しない Environment を参照されると保護ルールなしで作成するため、無ければ失敗させる（承認なしで実行されないようにする）
+inputs:
+  env:
+    description: 環境の名前（例 dev・stg・prod）
+    required: true
+  token:
+    description: "Environment を読む GitHub のトークン（actions: read）"
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TARGET_ENV: ${{ inputs.env }}
+      run: |
+        # Environment が無いと 404 になる。そのほかのエラー（権限など）は、内容を表示して止める
+        if ! RESPONSE=$(gh api "repos/${GITHUB_REPOSITORY}/environments/deploy-approval-${TARGET_ENV}" 2>&1); then
+          if echo "$RESPONSE" | grep -q "HTTP 404"; then
+            echo "::error::Environment deploy-approval-${TARGET_ENV} がありません。GitHub の Settings > Environments で作り、Required reviewers を設定します"
+          else
+            echo "::error::Environment deploy-approval-${TARGET_ENV} を読めませんでした: $RESPONSE"
+          fi
+          exit 1
+        fi
+        REVIEWERS=$(echo "$RESPONSE" | jq '[.protection_rules[]? | select(.type == "required_reviewers")] | length')
+        if [ "$REVIEWERS" = "0" ]; then
+          echo "::error::Environment deploy-approval-${TARGET_ENV} に Required reviewers が設定されていません。承認者を設定します"
+          exit 1
+        fi

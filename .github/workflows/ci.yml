@@ -1,0 +1,56 @@
+# 見本: PR の検査。AWS の認証は使わない。
+# 検査は、手元と hook と同じ入口のコマンド（setup-dev-harness で作ったもの）を呼ぶ。
+# ここに足すのは、入口に入れない重い検査（セキュリティの検査、IaC の合成・構文の検査）だけにする。
+# job の name は、ブランチ保護（ruleset）の必須ステータスチェックの名前と一致させる。
+name: ci
+
+on:
+  pull_request:
+  # main に入った後も検査し、main が壊れていないことを確かめる（CD とは別に動く）
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# 同じ PR の古い実行は止める。main への push は止めない
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      # 検査の入口のコマンド。案件のものに置き換える（例: make check、pnpm check）
+      - name: 検査（整形・lint・型・テスト・秘密情報）
+        run: npm run check
+
+  iac:
+    name: iac
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      # IaC に合わせて 1 つ残す。AWS の認証は要らない
+      # CDK: すべての環境を合成し、cdk-nag の指摘があれば失敗させる
+      - name: cdk synth
+        working-directory: infrastructure
+        run: npx cdk synth --no-notices > /dev/null
+      # SAM・CloudFormation: cfn-lint と cfn-guard（setup-dev-harness の references/IaC.md）
+      # - uses: aws-actions/setup-sam@v2
+      # - name: sam validate
+      #   working-directory: infrastructure
+      #   run: sam validate --lint
+      # - name: cfn-guard
+      #   working-directory: infrastructure
+      #   run: cfn-guard validate --data template.yaml --rules rules/

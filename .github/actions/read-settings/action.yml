@@ -1,0 +1,39 @@
+name: read-settings
+description: >-
+  infrastructure/bin/app.ts の Stage（<環境>）から、デプロイ先のアカウントとリージョンを読み、デプロイ用ロールの ARN を組み立てる。
+  cdk list を使うので、setup のあとに呼ぶ（AWS の認証は要らない。Stage の env にアカウントとリージョンを書いておく）
+inputs:
+  env:
+    description: 環境の名前（infrastructure/bin/app.ts の Stage の id）
+    required: true
+  deploy-role-name:
+    description: デプロイ用ロールの名前（リポジトリの変数 AWS_DEPLOY_ROLE_NAME）
+    required: true
+outputs:
+  region:
+    description: デプロイ先のリージョン
+    value: ${{ steps.read.outputs.region }}
+  role:
+    description: デプロイ用ロールの ARN
+    value: ${{ steps.read.outputs.role }}
+runs:
+  using: composite
+  steps:
+    - id: read
+      shell: bash
+      working-directory: infrastructure
+      env:
+        TARGET_ENV: ${{ inputs.env }}
+        DEPLOY_ROLE_NAME: ${{ inputs.deploy-role-name }}
+      run: |
+        set -euo pipefail
+        if [ -z "$DEPLOY_ROLE_NAME" ]; then echo "::error::リポジトリの変数 AWS_DEPLOY_ROLE_NAME がありません。デプロイ用ロールの名前を設定します"; exit 1; fi
+        # $(...) の中の失敗で止まるよう、いったん変数に入れてから read する
+        SETTINGS=$(npx cdk list --no-notices --long --json | node -e '
+          const env = process.env.TARGET_ENV;
+          const s = JSON.parse(require("fs").readFileSync(0, "utf-8")).filter((x) => x.id.startsWith(`${env}/`));
+          if (s.length !== 1) { console.error(`infrastructure/bin/app.ts に Stage ${env} が無いか、スタックが ${s.length} 個あります（1 個のはず）`); process.exit(1); }
+          console.log(s[0].environment.account, s[0].environment.region);')
+        read -r ACCOUNT REGION <<< "$SETTINGS"
+        echo "region=$REGION" >> "$GITHUB_OUTPUT"
+        echo "role=arn:aws:iam::${ACCOUNT}:role/${DEPLOY_ROLE_NAME}" >> "$GITHUB_OUTPUT"

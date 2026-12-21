@@ -1,0 +1,122 @@
+# 見本: CDK のアプリを 1 つの環境（infrastructure/bin/app.ts の Stage）にデプロイする。
+# 変更セットの作成 → 承認 → その変更セットの実行の 3 段。
+#   changeset  変更セットを作り、中身を Summary に出す（.github/actions/cdk-diff）。変更が無ければ消して終わる
+#   approval   承認を待つだけの job（Environment「deploy-approval-<環境>」の Required reviewers）
+#   execute    承認した変更セットを実行する（.github/actions/cdk-deploy）
+# main への push では dev に、手動実行では選んだ環境にデプロイする（いつ動かすかは案件で決める）。
+# 変更セットの名前は実行ごとに変え、concurrency で環境ごとに直列にする（承認待ちの間に次の push が来ても、承認していない変更セットは実行されない）。
+# 認証は GitHub の OIDC。デプロイ用ロールは環境ごとの AWS アカウントに同じ名前で作り、その名前をリポジトリの変数
+# AWS_DEPLOY_ROLE_NAME に設定する。アカウントとリージョンは infrastructure/bin/app.ts の Stage の値を使う。
+name: cd
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      env:
+        description: デプロイする環境（infrastructure/bin/app.ts の Stage）
+        type: choice
+        options: [dev, stg, prod]
+        default: dev
+
+env:
+  TARGET_ENV: ${{ inputs.env || 'dev' }}
+  # 承認を置かない環境（空白区切り）。案件で決めて ADR に残す。商用は入れない
+  NO_APPROVAL_ENVS: ''
+
+concurrency:
+  group: cd-${{ inputs.env || 'dev' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+  # Environment の保護ルールを読む（GET /repos/{owner}/{repo}/environments/{name}）
+  actions: read
+
+jobs:
+  changeset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      stack-id: ${{ steps.diff.outputs.stack-id }}
+      name: ${{ steps.name.outputs.name }}
+      has-changes: ${{ steps.diff.outputs.has-changes }}
+      needs-approval: ${{ steps.approval.outputs.needs-approval }}
+      region: ${{ steps.settings.outputs.region }}
+      role: ${{ steps.settings.outputs.role }}
+      target: ${{ env.TARGET_ENV }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # 試験用のリポジトリだけの手順：public のリポジトリにアカウント ID を置かないよう、リポジトリの変数で置き換える
+      - name: 試験用：アカウント ID を置き換える
+        env:
+          ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: sed -i "s/111111111111/${ACCOUNT_ID}/" infrastructure/bin/app.ts
+      - id: approval
+        run: |
+          if [[ " $NO_APPROVAL_ENVS " == *" $TARGET_ENV "* ]]; then
+            echo "needs-approval=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs-approval=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.approval.outputs.needs-approval == 'true'
+        uses: ./.github/actions/check-approval-environment
+        with:
+          env: ${{ env.TARGET_ENV }}
+          token: ${{ github.token }}
+      - uses: ./.github/actions/setup
+      - id: settings
+        uses: ./.github/actions/read-settings
+        with:
+          env: ${{ env.TARGET_ENV }}
+          deploy-role-name: ${{ vars.AWS_DEPLOY_ROLE_NAME }}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ steps.settings.outputs.role }}
+          aws-region: ${{ steps.settings.outputs.region }}
+      - id: name
+        run: echo "name=cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - id: diff
+        uses: ./.github/actions/cdk-diff
+        with:
+          env: ${{ env.TARGET_ENV }}
+          change-set-name: ${{ steps.name.outputs.name }}
+
+  approval:
+    needs: changeset
+    if: needs.changeset.outputs.has-changes == 'true' && needs.changeset.outputs.needs-approval == 'true'
+    runs-on: ubuntu-latest
+    environment: deploy-approval-${{ needs.changeset.outputs.target }}
+    steps:
+      - run: echo "変更セット ${{ needs.changeset.outputs.name }} の実行を承認しました"
+
+  execute:
+    needs: [changeset, approval]
+    # 承認の job が成功したとき、または承認を置かない環境で飛ばしたときだけ実行する
+    if: >-
+      always() && needs.changeset.result == 'success' && needs.changeset.outputs.has-changes == 'true' &&
+      (needs.approval.result == 'success' || (needs.approval.result == 'skipped' && needs.changeset.outputs.needs-approval == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # 試験用のリポジトリだけの手順：public のリポジトリにアカウント ID を置かないよう、リポジトリの変数で置き換える
+      - name: 試験用：アカウント ID を置き換える
+        env:
+          ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: sed -i "s/111111111111/${ACCOUNT_ID}/" infrastructure/bin/app.ts
+      - uses: ./.github/actions/setup
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ needs.changeset.outputs.role }}
+          aws-region: ${{ needs.changeset.outputs.region }}
+      - uses: ./.github/actions/cdk-deploy
+        with:
+          stack-id: ${{ needs.changeset.outputs.stack-id }}
+          change-set-name: ${{ needs.changeset.outputs.name }}

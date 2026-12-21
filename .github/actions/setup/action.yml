@@ -1,0 +1,14 @@
+# 見本: 実行環境と依存のパッケージを用意する。CI と CD の両方から呼ぶ。
+# 案件の言語とパッケージ管理に合わせて書き換える（例: Python なら actions/setup-python と uv）。
+# 版は導入時に公式のリリースで確かめ、コミットの SHA に固定する（タグはコメントに残す）。
+name: setup
+description: Node.js と依存のパッケージを用意する
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version-file: .node-version
+    # lock ファイルをコミットしている前提で、npm ci を使う（lock と違う依存が入らないようにする）
+    - shell: bash
+      run: npm ci --no-audit --no-fund

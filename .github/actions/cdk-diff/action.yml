@@ -1,0 +1,86 @@
+name: cdk-diff
+description: >-
+  1 つの環境のスタックの変更セットを作り（cdk deploy --method=prepare-change-set）、変更の一覧を Summary に出す。
+  変更が無ければ変更セットを消して has-changes=false を返す。AWS の認証を済ませてから呼ぶ
+inputs:
+  env:
+    description: 環境の名前（infrastructure/bin/app.ts の Stage の id）
+    required: true
+  change-set-name:
+    description: 変更セットの名前（実行ごとに変える）
+    required: true
+outputs:
+  stack-id:
+    description: CDK のスタックの ID（<環境>/<スタック>。cdk deploy に渡す）
+    value: ${{ steps.prepare.outputs.stack-id }}
+  stack:
+    description: CloudFormation のスタック名
+    value: ${{ steps.prepare.outputs.stack }}
+  has-changes:
+    description: 変更があるか（true・false）
+    value: ${{ steps.prepare.outputs.has-changes }}
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      working-directory: infrastructure
+      env:
+        TARGET_ENV: ${{ inputs.env }}
+        NAME: ${{ inputs.change-set-name }}
+      run: |
+        set -euo pipefail
+        # Stage の中のスタックは、cdk に渡す ID（<環境>/<スタック>）と CloudFormation のスタック名が違う
+        # すべての環境のスタックが合成されるので、この環境の Stage（<環境>/）のスタックを選ぶ
+        # $(...) の中の失敗で止まるよう、いったん変数に入れてから read する
+        STACKS=$(npx cdk list --no-notices --long --json | node -e '
+          const env = process.env.TARGET_ENV;
+          const s = JSON.parse(require("fs").readFileSync(0, "utf-8")).filter((x) => x.id.startsWith(`${env}/`));
+          if (s.length !== 1) { console.error(`${env}/ のスタックが ${s.length} 個あります（1 個のはず）`); process.exit(1); }
+          // id は「dev/Api (Api-dev)」の形なので、括弧のスタック名を外す
+          console.log(s[0].id.replace(/ \(.*\)$/, ""), s[0].name);')
+        read -r STACK_ID STACK <<< "$STACKS"
+        npx cdk deploy "$STACK_ID" --no-notices --require-approval never \
+          --method=prepare-change-set --change-set-name "$NAME"
+        echo "stack-id=$STACK_ID" >> "$GITHUB_OUTPUT"
+        echo "stack=$STACK" >> "$GITHUB_OUTPUT"
+
+        # 変更が無い変更セットは、状態が FAILED で、理由に「didn't contain changes」が入る。
+        # それ以外の失敗（権限やスタック名の誤りなど）は、変更なしとして扱わずに止める
+        RESULT=$(aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$NAME" \
+          --query '[Status, StatusReason]' --output text)
+        read -r STATUS REASON <<< "$RESULT"
+        if [ "$STATUS" = "FAILED" ]; then
+          if echo "$REASON" | grep -qE "didn't contain changes|No updates are to be performed"; then
+            echo "has-changes=false" >> "$GITHUB_OUTPUT"
+            aws cloudformation delete-change-set --stack-name "$STACK" --change-set-name "$NAME"
+            echo "## ${TARGET_ENV}: 変更はありません" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::変更セットの作成に失敗しました: $REASON"
+          exit 1
+        fi
+        echo "has-changes=true" >> "$GITHUB_OUTPUT"
+        {
+          echo "## ${TARGET_ENV}: 変更セット \`$NAME\`（スタック \`$STACK\`）"
+          echo
+          echo "| 操作 | 論理 ID | リソースの種類 | 置き換え |"
+          echo "|---|---|---|---|"
+          aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$NAME" \
+            --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text |
+            awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }'
+          # IAM やプロパティの変更まで見て承認できるよう、cdk diff の出力も折りたたんで載せる
+          echo
+          echo "<details><summary>cdk diff の出力</summary>"
+          echo
+          echo '````'
+          if ! npx cdk diff "$STACK_ID" --no-notices --no-color > "$RUNNER_TEMP/cdk-diff.txt" 2>&1; then
+            echo "cdk diff に失敗しました（上の変更の一覧と、ワークフローのログを確認します）"
+          fi
+          # Summary の上限（1 MiB）に収まるよう、先頭だけを載せる
+          head -c 500000 "$RUNNER_TEMP/cdk-diff.txt"
+          echo
+          echo '````'
+          echo
+          echo "</details>"
+        } >> "$GITHUB_STEP_SUMMARY"
