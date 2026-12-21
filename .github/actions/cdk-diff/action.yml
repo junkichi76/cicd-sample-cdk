@@ -70,11 +70,13 @@ runs:
             --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text |
             awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }'
           # IAM やプロパティの変更まで見て承認できるよう、cdk diff の出力も折りたたんで載せる
+          # --no-change-set: cdk diff が差分を見るための変更セットを作らないようにする。作らせると、初めて作るスタックでは
+          # 片付けのときに、上で作った変更セットごと REVIEW_IN_PROGRESS のスタックを消してしまい、実行が「does not exist」で止まる
           echo
           echo "<details><summary>cdk diff の出力</summary>"
           echo
           echo '````'
-          if ! npx cdk diff "$STACK_ID" --no-notices --no-color > "$RUNNER_TEMP/cdk-diff.txt" 2>&1; then
+          if ! npx cdk diff "$STACK_ID" --no-notices --no-color --no-change-set > "$RUNNER_TEMP/cdk-diff.txt" 2>&1; then
             echo "cdk diff に失敗しました（上の変更の一覧と、ワークフローのログを確認します）"
           fi
           # Summary の上限（1 MiB）に収まるよう、先頭だけを載せる
