@@ -2,7 +2,9 @@
 # 変更セットの作成 → 承認 → その変更セットの実行の 3 段。
 #   changeset  変更セットを作り、中身を Summary に出す（.github/actions/cdk-diff）。変更が無ければ消して終わる
 #   approval   承認を待つだけの job（Environment「deploy-approval-<環境>」の Required reviewers）
-#   execute    承認した変更セットを実行する（.github/actions/cdk-deploy）
+#   execute    承認した変更セットを実行する（.github/actions/execute-change-set）
+#              cdk deploy --method=execute-change-set は、初めて作るスタック（REVIEW_IN_PROGRESS）で「does not exist」と止まるので、
+#              CloudFormation の execute-change-set で実行する。アセットは変更セットを作るときに上げてあるので、合成も要らない
 # main への push では dev に、手動実行では選んだ環境にデプロイする（いつ動かすかは案件で決める）。
 # 変更セットの名前は実行ごとに変え、concurrency で環境ごとに直列にする（承認待ちの間に次の push が来ても、承認していない変更セットは実行されない）。
 # 認証は GitHub の OIDC。デプロイ用ロールは環境ごとの AWS アカウントに同じ名前で作り、その名前をリポジトリの変数
@@ -40,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      stack-id: ${{ steps.diff.outputs.stack-id }}
+      stack: ${{ steps.diff.outputs.stack }}
       name: ${{ steps.name.outputs.name }}
       has-changes: ${{ steps.diff.outputs.has-changes }}
       needs-approval: ${{ steps.approval.outputs.needs-approval }}
@@ -111,12 +113,11 @@ jobs:
         env:
           ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
         run: sed -i "s/111111111111/${ACCOUNT_ID}/" infrastructure/bin/app.ts
-      - uses: ./.github/actions/setup
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ needs.changeset.outputs.role }}
           aws-region: ${{ needs.changeset.outputs.region }}
-      - uses: ./.github/actions/cdk-deploy
+      - uses: ./.github/actions/execute-change-set
         with:
-          stack-id: ${{ needs.changeset.outputs.stack-id }}
-          change-set-name: ${{ needs.changeset.outputs.name }}
+          change-set-id: ${{ needs.changeset.outputs.name }}
+          stack: ${{ needs.changeset.outputs.stack }}
